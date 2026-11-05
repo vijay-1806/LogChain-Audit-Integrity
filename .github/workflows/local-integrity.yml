@@ -21,6 +21,7 @@ jobs:
       - run: node --check localchain/static/app.js
       - run: node tests/local/check_ui.js
       - run: bash -n scripts/start_local.sh
+      - run: docker compose config --quiet
   ethereum:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -88,3 +89,43 @@ jobs:
         run: |
           tail -100 /tmp/logchain-geth.log || true
           tail -100 /tmp/logchain-observer.log || true
+  container:
+    runs-on: ubuntu-latest
+    needs: [core, ethereum]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker compose build
+      - name: Verify blockchain-backed container
+        run: |
+          docker compose up -d --no-build
+          for attempt in {1..90}; do
+            if curl --fail --silent http://127.0.0.1:8080/ >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8080/ >/dev/null
+          docker compose exec -T logchain python -m localchain.setup smoke --data /data
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop test container
+        if: always()
+        run: docker compose down -v
+      - name: Sign in to Docker Hub
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/logchain-audit-integrity
+        run: |
+          for tag in "${GITHUB_SHA}" latest; do
+            docker tag logchain-audit-integrity:local "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

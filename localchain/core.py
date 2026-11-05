@@ -1,5 +1,6 @@
 """Durable outbox, source snapshots, exact verification, append-only observations."""
 import copy
+import hashlib
 import json
 import os
 import re
@@ -46,6 +47,10 @@ def validate(event):
         raise ValueError('Log exceeds 32 KiB')
 
 
+def source_token_hash(token):
+    return 'sha256:' + hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
 class Engine:
     def __init__(self, directory, ledger):
         self.root = Path(directory).resolve()
@@ -76,7 +81,10 @@ class Engine:
         for name, definition in [('mode', "TEXT NOT NULL DEFAULT 'api'"), ('last_seen', 'TEXT'), ('remote_error', 'TEXT')]:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE sources ADD COLUMN {name} {definition}')
-        self.db.commit()
+        with self.db:
+            for row in self.db.execute("SELECT id,token FROM sources WHERE token NOT LIKE 'sha256:%'").fetchall():
+                self.db.execute('UPDATE sources SET token=? WHERE id=?',
+                                (source_token_hash(row['token']), row['id']))
         self.snapshot = {'status': 'STARTING', 'checked_at': None, 'logs': [], 'sources': [], 'history': [], 'network': {'connected': False, 'mode': ledger.mode}, 'error': ''}
         self.scan_lock = threading.Lock()
 
@@ -91,7 +99,7 @@ class Engine:
         with self.lock, self.db:
             sid = uuid.uuid4().hex[:12]
             token = secrets.token_urlsafe(32)
-            self.db.execute('INSERT INTO sources(id,name,token,created,mode) VALUES (?,?,?,?,?)', (sid, name.strip(), token, now(), mode))
+            self.db.execute('INSERT INTO sources(id,name,token,created,mode) VALUES (?,?,?,?,?)', (sid, name.strip(), source_token_hash(token), now(), mode))
             atomic_json(self.path(sid), [])
             return {'id': sid, 'name': name.strip(), 'token': token, 'mode': mode, 'path': str(self.path(sid))}
 
@@ -103,7 +111,7 @@ class Engine:
     def authorize_source(self, sid, token):
         with self.lock:
             row = self.db.execute('SELECT token FROM sources WHERE id=?', (sid,)).fetchone()
-            return bool(row and secrets.compare_digest(row[0], token))
+            return bool(row and secrets.compare_digest(row[0], source_token_hash(token)))
 
     def read(self, sid):
         path = self.path(sid)
@@ -124,8 +132,11 @@ class Engine:
         if len({e['event_id'] for e in events}) != len(events) or len({e['sequence'] for e in events}) != len(events):
             raise ValueError('Duplicate event ID or sequence in request')
         with self.lock:
-            if not self.db.execute('SELECT 1 FROM sources WHERE id=?', (sid,)).fetchone():
+            source = self.db.execute('SELECT mode FROM sources WHERE id=?', (sid,)).fetchone()
+            if not source:
                 raise ValueError('Unknown source')
+            if source['mode'] == 'api_snapshot':
+                raise ValueError('This source requires complete API snapshots')
             current = self.read(sid)
             maximum = self.db.execute('SELECT COALESCE(MAX(sequence),0) FROM logs WHERE source=?', (sid,)).fetchone()[0]
             additions = []
@@ -151,13 +162,54 @@ class Engine:
                 self.db.execute('UPDATE sources SET last_seen=? WHERE id=?', (now(), sid))
             return {'accepted': len(additions), 'status': 'PENDING', 'message': 'Saved. Background worker will anchor and verify.'}
 
+    def ingest_v1(self, sid, events, *, snapshot=False):
+        """Normalize external events and assign stable sequences inside the source lock."""
+        if not isinstance(events, list) or not (0 <= len(events) <= 10000 if snapshot else 1 <= len(events) <= 100):
+            raise ValueError('Invalid number of events')
+        with self.lock:
+            maximum = self.db.execute(
+                'SELECT COALESCE(MAX(sequence),0) FROM logs WHERE source=?', (sid,)
+            ).fetchone()[0]
+            normalized = []
+            for event in events:
+                if not isinstance(event, dict):
+                    raise ValueError('Each log must be a JSON object')
+                record = dict(event)
+                record.setdefault('event_id', digest(event))
+                record.setdefault('timestamp', event.get('event_time'))
+                record.setdefault('actor', event.get('service', 'external'))
+                record.setdefault('action', 'log')
+                event_id = record['event_id']
+                if not isinstance(event_id, str):
+                    raise ValueError('Event ID must be a string')
+                previous = self.db.execute(
+                    'SELECT sequence,original FROM logs WHERE source=? AND event_id=?', (sid, event_id)
+                ).fetchone()
+                if snapshot and previous and 'activity_fields' not in json.loads(previous['original']):
+                    # Legacy commitments only covered the fields sent by the append worker.
+                    record.pop('activity_fields', None)
+                if 'sequence' not in record:
+                    if previous:
+                        record['sequence'] = previous[0]
+                    else:
+                        maximum += 1
+                        record['sequence'] = maximum
+                if type(record['sequence']) is int:
+                    maximum = max(maximum, record['sequence'])
+                normalized.append(record)
+            if snapshot:
+                for record in normalized:
+                    validate(record)
+                return self.sync(sid, normalized, api_snapshot=True)
+            return self.ingest(sid, normalized)
+
     def rotate_source_token(self, sid):
         with self.lock, self.db:
             row = self.db.execute('SELECT name,mode FROM sources WHERE id=?', (sid,)).fetchone()
             if not row:
                 raise ValueError('Unknown source')
             token = secrets.token_urlsafe(32)
-            self.db.execute('UPDATE sources SET token=? WHERE id=?', (token, sid))
+            self.db.execute('UPDATE sources SET token=? WHERE id=?', (source_token_hash(token), sid))
             return {'id': sid, 'name': row['name'], 'mode': row['mode'], 'token': token}
 
     def source_unavailable(self, sid, message):
@@ -167,14 +219,16 @@ class Engine:
             self.db.execute('UPDATE sources SET remote_error=?,last_seen=? WHERE id=?', (message,now(),sid))
         return {'status':'SOURCE_UNAVAILABLE'}
 
-    def sync(self, sid, events):
+    def sync(self, sid, events, *, api_snapshot=False):
         """Mirror observed source contents; keep previously trusted originals immutable."""
         if not isinstance(events, list) or len(events) > 10000 or any(not isinstance(e, dict) for e in events):
             raise ValueError('Supply an array of at most 10000 log objects')
         with self.lock:
             source = self.db.execute('SELECT mode FROM sources WHERE id=?', (sid,)).fetchone()
-            if not source or source['mode'] != 'file':
-                raise ValueError('Snapshot sync requires a file-agent source')
+            modes = ('api', 'api_snapshot') if api_snapshot else ('file',)
+            if not source or source['mode'] not in modes:
+                raise ValueError('Snapshot endpoint does not match the source connection method')
+            mode = 'api_snapshot' if api_snapshot else 'file'
             known = {r['event_id'] for r in self.db.execute('SELECT event_id FROM logs WHERE source=?', (sid,))}
             maximum = self.db.execute('SELECT COALESCE(MAX(sequence),0) FROM logs WHERE source=?', (sid,)).fetchone()[0]
             additions = []
@@ -197,7 +251,7 @@ class Engine:
                     key = self.namespace + 'log:' + sid + ':' + event['event_id']
                     self.db.execute('INSERT INTO logs VALUES (?,?,?,?,?,?,NULL,?)',
                                     (sid,event['event_id'],event['sequence'],canonical(event),digest(event),key,now()))
-                self.db.execute('UPDATE sources SET last_seen=?,remote_error=NULL WHERE id=?', (now(), sid))
+                self.db.execute('UPDATE sources SET last_seen=?,remote_error=NULL,mode=? WHERE id=?', (now(), mode, sid))
             atomic_json(self.path(sid), events)
             return {'accepted':len(additions), 'observed':len(events), 'status':'PENDING'}
 
@@ -250,7 +304,7 @@ class Engine:
                             source_states.append({**source,'state':'PENDING','count':0,'path':str(self.path(sid))})
                             continue
                         try:
-                            if source['mode'] == 'file':
+                            if source['mode'] in ('file', 'api_snapshot'):
                                 if source['remote_error']:
                                     raise ValueError(source['remote_error'])
                                 if not source['last_seen'] or (datetime.now(timezone.utc)-datetime.fromisoformat(source['last_seen'])).total_seconds()>15:

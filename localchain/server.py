@@ -171,6 +171,16 @@ def make_server(engine, token, port=8080, server_class=ThreadingHTTPServer, moni
                     if not user:
                         return self.send(401, {'error':'Incorrect email or password'})
                     return self.signed_in(user)
+                if path in ('/v1/ingest', '/v1/ingest/batch', '/v1/ingest/snapshot'):
+                    sid = self.headers.get('X-Source-ID', '')
+                    bearer = self.headers.get('Authorization', '').removeprefix('Bearer ')
+                    target = accounts.source_engine(sid, bearer) if accounts else (
+                        engine if engine.authorize_source(sid, bearer) else None
+                    )
+                    if target is None:
+                        return self.send(401, {'error': 'Invalid source credentials'})
+                    events = body.get('events', [body]) if path == '/v1/ingest' else body.get('events')
+                    return self.send(202, target.ingest_v1(sid, events, snapshot=path == '/v1/ingest/snapshot'))
                 parts = path.strip('/').split('/')
                 if len(parts)==4 and parts[:2]==['api','sources'] and parts[3] in ('events','sync','unavailable'):
                     sid = parts[2]

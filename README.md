@@ -111,3 +111,29 @@ Original log contents live in local evidence storage; cryptographic commitments 
 This version runs on one computer and binds to loopback. File snapshots target small log files under 900 KB and under the serialized request limit. Register a new source when rotating files. Plain-text identity uses physical line numbers; structured stable IDs give more precise deletion tracking. Keep each agent's state file across restarts. A change made and restored entirely between agent reads may be missed.
 
 One validator depends on its signing key and chain data remaining trusted. The pinned legacy Geth/Clique setup is an educational private network. Review [multi-node instructions](docs/MULTI_NODE.md) and [local architecture](docs/LOCAL_ARCHITECTURE.md) for its trust and expansion model. Runtime data, keys, credentials and agent connection configs must remain outside version control.
+
+See [the build plan reconciliation](docs/BUILD_PLAN.md) for the versioned ingest API and Ubuntu Compose setup.
+
+## Docker and Docker Hub
+
+On Linux amd64, stop the native LogChain launcher to free ports 8080 and 8545, then run:
+
+```bash
+docker compose up -d --build
+docker compose logs -f logchain
+```
+
+Open http://127.0.0.1:8080. The container starts Geth and deploys the contract on
+first launch. Its named volume stores accounts, source tokens, audit evidence and
+the chain together. This is a new workspace when launched with an empty volume.
+Use `docker compose down` to stop it and retain the volume. For HostVault, create
+an API source in this workspace and configure the forwarder with its credentials.
+Run the updated forwarder with `--watch-integrity` to detect changes and deletions.
+
+On GitHub, set the repository Actions variable `DOCKERHUB_USERNAME` and the
+Actions secret `DOCKERHUB_TOKEN` (a Docker Hub token with write access).
+The workflow runs the Python and Ethereum checks, builds the container and tests
+a blockchain commitment inside it. Successful runs on `main` publish
+`DOCKERHUB_USERNAME/logchain-audit-integrity` with commit SHA and `latest` tags.
+To run the published image on Linux from this checkout, set `LOGCHAIN_IMAGE` to
+the published tag and use `docker compose up -d --no-build --pull always`.

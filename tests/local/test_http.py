@@ -76,6 +76,22 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(json.loads(body)['status'],'VERIFIED')
 
+    def test_versioned_ingest_normalizes_and_retries(self):
+        _, _, response = self.request('/api/sources', {'name': 'App'}, token='admin-test-token')
+        source = json.loads(response)
+        headers = {'X-Source-ID': source['id']}
+        event = {'event_id': 'first', 'event_time': now(), 'service': 'auth', 'message': 'Signed in'}
+        self.assertEqual(self.request('/v1/ingest', event, token='bad', headers=headers)[0], 401)
+        status, _, response = self.request('/v1/ingest', event, token=source['token'], headers=headers)
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(response)['accepted'], 1)
+        status, _, response = self.request('/v1/ingest/batch', {'events': [event]},
+                                           token=source['token'], headers=headers)
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(response)['accepted'], 0)
+        self.assertEqual(self.engine.read(source['id'])[0]['sequence'], 1)
+        self.assertEqual(self.engine.verify()['status'], 'VERIFIED')
+
     def test_csrf_and_dns_rebinding_rejected(self):
         self.assertEqual(self.request('/api/sources',{'name':'a'},token='admin-test-token',headers={'Origin':'http://evil.example'})[0],403)
         self.assertEqual(self.request('/',headers={'Host':'evil.example:8080'})[0],403)

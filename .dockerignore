@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!requirements-local.txt
+!localchain/
+!localchain/**
+!scripts/
+!scripts/download_geth.py
+!scripts/start_local.sh
+!backend/
+!backend/LogIntegrityV3_abi.json
+!contracts/
+!contracts/LogIntegrityV3.sol
+**/__pycache__/

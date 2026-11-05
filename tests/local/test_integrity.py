@@ -42,6 +42,27 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual([h['kind'] for h in reversed(last['history'])], ['MODIFIED','MODIFIED','RESTORED','MODIFIED','RESTORED'])
         self.assertTrue(all(h['receipt'] for h in last['history']))
 
+    def test_api_snapshot_detects_changes_to_existing_commitments(self):
+        source = self.engine.add_source('HostVault')
+        sid = source['id']
+        original = [
+            {'event_id': f'hostvault-{i}', 'event_time': now(), 'actor': 'user-1',
+             'service': 'hostvault', 'action': 'login', 'message': 'Original'}
+            for i in (1, 2)
+        ]
+        self.engine.ingest_v1(sid, original)
+        self.assertEqual(self.engine.verify()['status'], 'VERIFIED')
+
+        modified = dict(original[0], message='Changed in HostVault')
+        self.engine.ingest_v1(sid, [modified], snapshot=True)
+        result = self.engine.verify()
+        rows = {row['event_id']: row for row in result['logs'] if row['source'] == sid}
+        self.assertEqual(rows['hostvault-1']['state'], 'MODIFIED')
+        self.assertEqual(rows['hostvault-1']['original']['message'], 'Original')
+        self.assertEqual(rows['hostvault-2']['state'], 'DELETED')
+        self.assertCountEqual([entry['kind'] for entry in result['history']], ['MODIFIED', 'DELETED'])
+        self.assertEqual(len(self.engine.verify()['history']), 2)
+
     def test_delete_has_no_cascading_reorder_false_alarm(self):
         result = self.write([self.originals[0], self.originals[2]])
         self.assertEqual([r['state'] for r in result['logs']], ['VERIFIED','DELETED','VERIFIED'])

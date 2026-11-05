@@ -4,10 +4,12 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mode="ethereum"
 run_demo=false
+container=false
 for arg in "$@"; do
   case "$arg" in
     --simulate) mode="--simulate" ;;
     --demo) run_demo=true ;;
+    --container) container=true ;;
     *) echo "Usage: bash scripts/start_local.sh [--simulate] [--demo]"; exit 2 ;;
   esac
 done
@@ -21,8 +23,14 @@ cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
-if [[ "$mode" == "--simulate" ]]; then
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if $container; then
+  py=python
+  data=/data
+  flags=()
+elif [[ "$mode" == "--simulate" ]]; then
   py=python3
   data=runtime-simulation
   flags=(--simulate)
@@ -33,6 +41,10 @@ else
   "$py" scripts/download_geth.py
   data=runtime
   flags=()
+fi
+if $container && [[ "$mode" != "ethereum" || "$run_demo" == true ]]; then
+  echo 'Container mode requires Ethereum without the optional demo.' >&2
+  exit 2
 fi
 mkdir -p "$data"
 chmod 700 "$data"
@@ -56,8 +68,16 @@ for attempt in range(60):
 else:
     raise SystemExit('Node did not seal a block. Inspect runtime/node-console.log.')
 PY
-  if "$py" -c 'import json,sys;sys.exit(bool(json.load(open("runtime/chain.json")).get("contract")))'; then
+  if "$py" -c 'import json,sys;sys.exit(bool(json.load(open(sys.argv[1])).get("contract")))' "$data/chain.json"; then
     "$py" -m localchain.setup deploy --data "$data"
+  fi
+  if $container; then
+    "$py" - "$data/chain.json" <<'PY_CHECK'
+import json, sys
+from localchain.ledger import EthereumLedger
+with open(sys.argv[1]) as config:
+    EthereumLedger(json.load(config)).check()
+PY_CHECK
   fi
 fi
 "$py" -m localchain.server --data "$data" "${flags[@]}" &
@@ -84,4 +104,8 @@ echo "Dashboard: http://127.0.0.1:8080"
 echo "Create your account and connect your project on the dashboard."
 echo "Read your login token locally: cat $data/admin.token"
 echo 'Press Ctrl+C to stop. Data and commitments are preserved.'
-wait
+if $container; then
+  wait -n
+else
+  wait
+fi
