@@ -106,7 +106,8 @@ def main():
         import solcx
         import solcx.install
         solcx.install.BINARY_DOWNLOAD_BASE = 'https://binaries.soliditylang.org/{}-amd64/{}'
-        solcx.install_solc('0.8.19')
+        if '0.8.19' not in {str(version) for version in solcx.get_installed_solc_versions()}:
+            solcx.install_solc('0.8.19')
         source = (Path(__file__).resolve().parents[1] / 'contracts/LogIntegrityV3.sol').read_text()
         compiled = solcx.compile_standard({'language': 'Solidity', 'sources': {'LogIntegrityV3.sol': {'content': source}},
                     'settings': {'optimizer': {'enabled': True, 'runs': 200}, 'viaIR': True, 'evmVersion': 'berlin',
