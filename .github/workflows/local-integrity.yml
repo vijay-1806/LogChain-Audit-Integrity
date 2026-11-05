@@ -8,6 +8,7 @@ permissions:
   contents: read
 jobs:
   core:
+    name: Core Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +24,7 @@ jobs:
       - run: bash -n scripts/start_local.sh
       - run: docker compose config --quiet
   ethereum:
+    name: Ethereum Checks
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -98,7 +100,8 @@ jobs:
         run: |
           tail -100 /tmp/logchain-geth.log || true
           tail -100 /tmp/logchain-observer.log || true
-  container:
+  build_image:
+    name: Build Image
     runs-on: ubuntu-latest
     needs: [core, ethereum]
     timeout-minutes: 15
@@ -106,6 +109,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker compose build
+      - name: Save built image
+        run: docker save --output "$RUNNER_TEMP/logchain-image.tar" logchain-audit-integrity:local
+      - name: Upload built image
+        uses: actions/upload-artifact@v4
+        with:
+          name: logchain-image
+          path: ${{ runner.temp }}/logchain-image.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  test_container:
+    name: Test Container
+    runs-on: ubuntu-latest
+    needs: build_image
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built image
+        uses: actions/download-artifact@v4
+        with:
+          name: logchain-image
+          path: ${{ runner.temp }}
+      - name: Load built image
+        run: docker load --input "$RUNNER_TEMP/logchain-image.tar"
       - name: Verify blockchain-backed container
         run: |
           docker compose up -d --no-build
@@ -123,6 +150,21 @@ jobs:
       - name: Stop test container
         if: always()
         run: docker compose down -v
+
+  push_image:
+    name: Push to Docker Hub
+    runs-on: ubuntu-latest
+    needs: test_container
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    timeout-minutes: 15
+    steps:
+      - name: Download built image
+        uses: actions/download-artifact@v4
+        with:
+          name: logchain-image
+          path: ${{ runner.temp }}
+      - name: Load built image
+        run: docker load --input "$RUNNER_TEMP/logchain-image.tar"
       - name: Sign in to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v4
