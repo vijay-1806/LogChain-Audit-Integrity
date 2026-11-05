@@ -95,7 +95,8 @@ def main():
             # StaticNodes is persisted so nodiscover still establishes the approved connection.
             toml = root / (args.observer_name + '.toml')
             toml.write_text('[Node.P2P]\nStaticNodes = [' + json.dumps(args.enode) + ']\n')
-            command += ['--config', str(toml)]
+            # Let the OS choose an authenticated RPC port for each observer.
+            command += ['--config', str(toml), '--authrpc.port', '0']
         print('Starting local Clique lab. RPC is loopback-only; admin/personal are not exposed over HTTP.', flush=True)
         os.execv(geth, command)
     web3 = client(config)

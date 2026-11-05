@@ -57,6 +57,15 @@ jobs:
           ENODE=$(bin/geth attach --exec 'admin.nodeInfo.enode' runtime/node/geth.ipc | tr -d '"')
           ENODE=$(printf '%s' "$ENODE" | sed -E 's/@[^:]+:/@127.0.0.1:/')
           python -m localchain.setup observer --enode "$ENODE" > /tmp/logchain-observer.log 2>&1 &
+          observer_pid=$!
+          for attempt in {1..30}; do
+            kill -0 "$observer_pid" || { cat /tmp/logchain-observer.log; exit 1; }
+            if curl --fail --silent http://127.0.0.1:8546/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:8546/ >/dev/null
           python - <<'PY'
           import json, time
           from web3 import Web3
