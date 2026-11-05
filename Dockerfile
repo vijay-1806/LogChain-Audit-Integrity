@@ -6,6 +6,7 @@ COPY requirements-local.txt .
 COPY scripts/download_geth.py scripts/start_local.sh ./scripts/
 RUN pip install --no-cache-dir -r requirements-local.txt \
     && python scripts/download_geth.py \
+    && install -d -m 0755 "$SOLCX_BINARY_PATH" \
     && python -c "import solcx.install; solcx.install.BINARY_DOWNLOAD_BASE = 'https://binaries.soliditylang.org/{}-amd64/{}'; solcx.install_solc('0.8.19')" \
     && install -d -m 0700 -o 10001 -g 10001 /data
 
