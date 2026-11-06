@@ -102,13 +102,13 @@ The GitHub Actions workflow exercises core tests and real-node smoke/observer re
 | `contracts/LogIntegrityV3.sol` | Append-only commitment contract |
 | `tests/local/` | Local account, agent, integrity and HTTP regression checks |
 
-This repository contains the local account/source platform. Use the local launcher for this workflow.
+This repository contains the LogChain platform. Start it with the local launcher or Docker Compose.
 
 ## Boundaries
 
 Original log contents live in local evidence storage; cryptographic commitments and incident proofs are anchored on-chain. Blockchain provides tamper evidence relative to first received input, not proof that the input was truthful.
 
-This version runs on one computer and binds to loopback. File snapshots target small log files under 900 KB and under the serialized request limit. Register a new source when rotating files. Plain-text identity uses physical line numbers; structured stable IDs give more precise deletion tracking. Keep each agent's state file across restarts. A change made and restored entirely between agent reads may be missed.
+The dashboard and Ethereum RPC bind to loopback. Observer nodes connect over private P2P networking. File snapshots target small log files under 900 KB and under the serialized request limit. Register a new source when rotating files. Plain-text identity uses physical line numbers; structured stable IDs give more precise deletion tracking. Keep each agent's state file across restarts. A change made and restored entirely between agent reads may be missed.
 
 One validator depends on its signing key and chain data remaining trusted. The pinned legacy Geth/Clique setup is an educational private network. Review [multi-node instructions](docs/MULTI_NODE.md) and [local architecture](docs/LOCAL_ARCHITECTURE.md) for its trust and expansion model. Runtime data, keys, credentials and agent connection configs must remain outside version control.
 
@@ -116,19 +116,94 @@ See [the build plan reconciliation](docs/BUILD_PLAN.md) for the versioned ingest
 
 ## Docker and Docker Hub
 
-On Linux amd64, stop the native LogChain launcher to free ports 8080 and 8545, then run:
+### Start LogChain and Geth
+
+From the repository on Linux amd64, stop any existing LogChain and Geth
+processes, then run one command:
 
 ```bash
-docker compose up -d --build
-docker compose logs -f logchain
+sudo docker compose up -d --build
 ```
 
-Open http://127.0.0.1:8080. The container starts Geth and deploys the contract on
-first launch. Its named volume stores accounts, source tokens, audit evidence and
-the chain together. This is a new workspace when launched with an empty volume.
-Use `docker compose down` to stop it and retain the volume. For HostVault, create
-an API source in this workspace and configure the forwarder with its credentials.
-Run the updated forwarder with `--watch-integrity` to detect changes and deletions.
+Open [LogChain](http://127.0.0.1:8080). To see startup output, run
+`sudo docker compose logs -f logchain`. The named volume stores the chain,
+accounts, source tokens and audit evidence. An empty volume creates a new
+workspace. `sudo docker compose down` retains the data.
+
+### Reuse an existing chain and enable LAN peers
+
+If you already ran LogChain outside Docker, stop the native signer and dashboard
+and back up their complete runtime before switching. In the repository's local
+`.env` file, add these settings with your actual path, owner IDs and LAN subnet:
+
+```dotenv
+LOGCHAIN_RUNTIME=/home/vijay/Downloads/LogChain-Audit-Integrity/runtime
+LOGCHAIN_USER=1000:1000
+LOGCHAIN_NETRESTRICT=10.122.216.0/24
+```
+
+Use `id -u` and `id -g` to get the numeric IDs of the account that owns
+`runtime/`. Run the same Compose command. The container uses that runtime
+directly and refuses to initialize an incomplete mounted backup. Run only
+one signer against this runtime. For a new Docker chain with LAN peers,
+set only `LOGCHAIN_NETRESTRICT`.
+
+### Connect a log-producing application
+
+Run the application and its log exporter separately. In LogChain, create or
+sign in to a workspace, add a source, and download its connection configuration.
+
+- **Log file:** Choose the file agent, then run
+  `python3 logchain-agent.py --config connection.json` beside the client
+  application's logs. Use the actual downloaded filenames.
+- **Structured API:** Use the source token and the [API integration](#api-integration)
+  example. To check changes or deletions in a source system through the API,
+  send complete snapshots to `POST /v1/ingest/snapshot` with
+  `X-Source-ID` and `Authorization: Bearer SOURCE_TOKEN`. Keep event IDs
+  stable, preserve the source order, and send the full current record set
+  in the `events` array. A snapshot-enabled source then expects snapshots.
+  Keep the exporter running so LogChain can compare subsequent snapshots.
+
+Clients on the primary can use `http://127.0.0.1:8080`. For a client on another
+machine, use an authorized tunnel or a secured HTTPS proxy to the dashboard
+and API. Ethereum RPC stays local.
+
+### Add an observer on another PC
+
+1. Set `LOGCHAIN_NETRESTRICT` on the primary to include the observer's LAN
+   subnet. Allow inbound TCP `30303` from the observer's LAN IP on the primary
+   firewall. Apply the settings with `sudo docker compose up -d --build`.
+2. On the primary, print the enode and export the public genesis file:
+
+   ```bash
+   sudo docker compose exec -T logchain bin/geth attach \
+     --exec 'admin.nodeInfo.enode' /data/node/geth.ipc
+   sudo docker compose exec -T logchain cat /data/genesis.json > logchain-genesis.json
+   ```
+
+   Use the printed enode without quotes and replace its host after `@`
+   with the primary's LAN IP (for example, `10.122.216.100`).
+3. On the observer PC (Ubuntu WSL for Windows), use the same project checkout
+   with its Python environment and pinned Geth installed. Copy
+   `logchain-genesis.json` to `runtime-observer/genesis.json` and run:
+
+   ```bash
+   read -rp 'Primary enode URL: ' primary_enode
+   .venv/bin/python -m localchain.setup observer --data runtime-observer \
+     --enode "$primary_enode" --netrestrict 10.122.216.0/24
+   ```
+
+   Replace the CIDR with the subnet containing the primary's LAN address.
+   From a second observer terminal, check the peer count and block height:
+
+   ```bash
+   bin/geth attach --exec 'net.peerCount' runtime-observer/observer1/geth.ipc
+   bin/geth attach --exec 'eth.blockNumber' runtime-observer/observer1/geth.ipc
+   ```
+
+   One connected peer is expected with two nodes. A rising block height shows
+   that replication is progressing. Observers replicate the chain; signer
+   takeover is manual.
 
 On GitHub, set the repository Actions variable `DOCKERHUB_USERNAME` and the
 Actions secret `DOCKERHUB_TOKEN` (a Docker Hub token with write access).

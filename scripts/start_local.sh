@@ -46,11 +46,18 @@ if $container && [[ "$mode" != "ethereum" || "$run_demo" == true ]]; then
   echo 'Container mode requires Ethereum without the optional demo.' >&2
   exit 2
 fi
+if $container && [[ -n "${LOGCHAIN_EXISTING_RUNTIME:-}" ]]; then
+  if [[ ! -s "$data/chain.json" || ! -s "$data/genesis.json" || ! -d "$data/node/geth/chaindata" ]]; then
+    echo 'The mounted runtime is incomplete. Check LOGCHAIN_RUNTIME before starting.' >&2
+    exit 1
+  fi
+fi
 mkdir -p "$data"
 chmod 700 "$data"
 if [[ "$mode" == "ethereum" ]]; then
   if [[ ! -f "$data/chain.json" ]]; then "$py" -m localchain.setup init --data "$data"; fi
-  "$py" -m localchain.setup start --data "$data" > "$data/node-console.log" 2>&1 &
+  "$py" -m localchain.setup start --data "$data" \
+    --netrestrict "${LOGCHAIN_NETRESTRICT:-127.0.0.0/8}" > "$data/node-console.log" 2>&1 &
   pids+=("$!")
   "$py" - <<'PY'
 import json,time

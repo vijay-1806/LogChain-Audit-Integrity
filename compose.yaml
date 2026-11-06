@@ -4,11 +4,15 @@ services:
     build: .
     platform: linux/amd64
     init: true
+    user: ${LOGCHAIN_USER:-10001:10001}
+    environment:
+      LOGCHAIN_NETRESTRICT: ${LOGCHAIN_NETRESTRICT:-127.0.0.0/8}
+      LOGCHAIN_EXISTING_RUNTIME: ${LOGCHAIN_RUNTIME:-}
     # Linux host networking keeps the dashboard and Geth RPC bound to loopback.
     network_mode: host
     stop_grace_period: 45s
     volumes:
-      - logchain-ethereum:/data
+      - ${LOGCHAIN_RUNTIME:-logchain-ethereum}:/data
     cap_drop:
       - ALL
     security_opt:
